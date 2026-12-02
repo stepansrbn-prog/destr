@@ -16,7 +16,9 @@ from google.genai import types
 from PIL import Image, ImageDraw, ImageFont
 from pptx import Presentation
 from pptx.dml.color import RGBColor
+from pptx.enum.shapes import MSO_SHAPE
 from pptx.util import Inches, Pt as PptxPt
+import requests
 from telegram import (
     BotCommand,
     InlineKeyboardButton,
@@ -120,13 +122,109 @@ def main_reply_keyboard() -> ReplyKeyboardMarkup:
     )
 
 
-def build_pptx(topic: str) -> tuple[str, bytes]:
+PPTX_THEMES = {
+    "dark": {
+        "name": "🌌 Тёмная",
+        "title_bg": RGBColor(15, 23, 42),
+        "slide_bg": RGBColor(15, 23, 42),
+        "accent": RGBColor(56, 189, 248),
+        "title_fg": RGBColor(255, 255, 255),
+        "sub_fg": RGBColor(148, 163, 184),
+        "head_fg": RGBColor(56, 189, 248),
+        "body_fg": RGBColor(226, 232, 240),
+    },
+    "light": {
+        "name": "🌿 Светлая",
+        "title_bg": RGBColor(6, 78, 59),
+        "slide_bg": RGBColor(248, 250, 252),
+        "accent": RGBColor(16, 185, 129),
+        "title_fg": RGBColor(255, 255, 255),
+        "sub_fg": RGBColor(167, 243, 208),
+        "head_fg": RGBColor(6, 78, 59),
+        "body_fg": RGBColor(30, 41, 59),
+    },
+    "classic": {
+        "name": "🏛 Классика",
+        "title_bg": RGBColor(30, 58, 138),
+        "slide_bg": RGBColor(255, 251, 235),
+        "accent": RGBColor(180, 83, 9),
+        "title_fg": RGBColor(255, 255, 255),
+        "sub_fg": RGBColor(219, 234, 254),
+        "head_fg": RGBColor(30, 58, 138),
+        "body_fg": RGBColor(41, 37, 36),
+    },
+    "vibrant": {
+        "name": "🔥 Яркая",
+        "title_bg": RGBColor(88, 28, 135),
+        "slide_bg": RGBColor(250, 245, 255),
+        "accent": RGBColor(244, 63, 94),
+        "title_fg": RGBColor(255, 255, 255),
+        "sub_fg": RGBColor(233, 213, 255),
+        "head_fg": RGBColor(88, 28, 135),
+        "body_fg": RGBColor(31, 41, 55),
+    },
+}
+
+
+def pptx_theme_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("🌌 Тёмная", callback_data="pptx_theme:dark"),
+                InlineKeyboardButton("🌿 Светлая", callback_data="pptx_theme:light"),
+            ],
+            [
+                InlineKeyboardButton("🏛 Классика", callback_data="pptx_theme:classic"),
+                InlineKeyboardButton("🔥 Яркая", callback_data="pptx_theme:vibrant"),
+            ],
+        ]
+    )
+
+
+def fetch_slide_image(query: str) -> bytes | None:
+    if not query:
+        return None
+    try:
+        headers = {"User-Agent": "SchoolBot/1.0 (https://github.com/stepansrbn-prog/destr)"}
+        r = requests.get(
+            "https://commons.wikimedia.org/w/api.php",
+            params={
+                "action": "query",
+                "generator": "search",
+                "gsrsearch": f"filetype:bitmap {query}",
+                "gsrnamespace": 6,
+                "gsrlimit": 3,
+                "prop": "imageinfo",
+                "iiprop": "url|mime",
+                "iiurlwidth": 800,
+                "format": "json",
+            },
+            headers=headers,
+            timeout=6,
+        )
+        pages = (r.json().get("query") or {}).get("pages") or {}
+        for page in pages.values():
+            info = (page.get("imageinfo") or [{}])[0]
+            mime = info.get("mime", "")
+            img_url = info.get("thumburl") or info.get("url")
+            if img_url and ("jpeg" in mime or "png" in mime):
+                img_resp = requests.get(img_url, headers=headers, timeout=8)
+                if img_resp.status_code == 200 and len(img_resp.content) > 2000:
+                    return img_resp.content
+    except Exception:
+        pass
+    return None
+
+
+def build_pptx(topic: str, theme_key: str = "dark") -> tuple[str, bytes]:
+    theme = PPTX_THEMES.get(theme_key, PPTX_THEMES["dark"])
     prompt = (
         f"Сделай структуру школьной презентации на тему: {topic}.\n"
         "Пиши простым, грамотным и живым языком, без канцелярита и штампов нейросетей. "
+        "Для КАЖДОГО слайда обязательно укажи image_query — 2–3 ключевых слова на АНГЛИЙСКОМ для поиска фото в энциклопедии. "
         "Верни ТОЛЬКО валидный JSON без markdown-обёрток:\n"
         '{"title": "Заголовок презентации", "subtitle": "Краткий подзаголовок", '
-        '"slides": [{"title": "Заголовок слайда", "bullets": ["Тезис 1", "Тезис 2", "Тезис 3"]}]}'
+        '"slides": [{"title": "Заголовок слайда", "bullets": ["Тезис 1", "Тезис 2", "Тезис 3"], "image_query": "volcano eruption"}]}'
     )
     resp = client.models.generate_content(
         model=GEMINI_MODEL,
@@ -144,52 +242,95 @@ def build_pptx(topic: str) -> tuple[str, bytes]:
     s0 = prs.slides.add_slide(blank)
     bg0 = s0.background.fill
     bg0.solid()
-    bg0.fore_color.rgb = RGBColor(23, 37, 84)  # тёмно-синий
+    bg0.fore_color.rgb = theme["title_bg"]
 
-    tb = s0.shapes.add_textbox(Inches(1.0), Inches(2.2), Inches(11.3), Inches(2.0))
+    # Акцентная полоса слева
+    bar0 = s0.shapes.add_shape(MSO_SHAPE.RECTANGLE, Inches(0), Inches(0), Inches(0.35), Inches(7.5))
+    bar0.fill.solid()
+    bar0.fill.fore_color.rgb = theme["accent"]
+    bar0.line.fill.background()
+
+    tb = s0.shapes.add_textbox(Inches(1.1), Inches(2.2), Inches(11.2), Inches(2.0))
     tf = tb.text_frame
     tf.word_wrap = True
     p = tf.paragraphs[0]
     p.text = data.get("title", topic)
     p.font.size = PptxPt(44)
     p.font.bold = True
-    p.font.color.rgb = RGBColor(255, 255, 255)
+    p.font.color.rgb = theme["title_fg"]
 
-    sub = s0.shapes.add_textbox(Inches(1.0), Inches(4.4), Inches(11.3), Inches(1.2))
+    sub = s0.shapes.add_textbox(Inches(1.1), Inches(4.4), Inches(11.2), Inches(1.2))
     stf = sub.text_frame
     stf.word_wrap = True
     sp = stf.paragraphs[0]
     sp.text = data.get("subtitle", "")
     sp.font.size = PptxPt(24)
-    sp.font.color.rgb = RGBColor(191, 219, 254)
+    sp.font.color.rgb = theme["sub_fg"]
 
     # Основные слайды
-    for slide_data in data.get("slides", []):
+    slides_list = data.get("slides", [])
+    for slide_idx, slide_data in enumerate(slides_list, start=1):
         sl = prs.slides.add_slide(blank)
         bg = sl.background.fill
         bg.solid()
-        bg.fore_color.rgb = RGBColor(248, 250, 252)
+        bg.fore_color.rgb = theme["slide_bg"]
+
+        # Верхняя акцентная полоска
+        top_bar = sl.shapes.add_shape(MSO_SHAPE.RECTANGLE, Inches(0), Inches(0), Inches(13.333), Inches(0.15))
+        top_bar.fill.solid()
+        top_bar.fill.fore_color.rgb = theme["accent"]
+        top_bar.line.fill.background()
 
         # Заголовок
-        htb = sl.shapes.add_textbox(Inches(0.8), Inches(0.5), Inches(11.7), Inches(1.0))
+        htb = sl.shapes.add_textbox(Inches(0.7), Inches(0.45), Inches(11.9), Inches(0.95))
         htf = htb.text_frame
         htf.word_wrap = True
         hp = htf.paragraphs[0]
         hp.text = slide_data.get("title", "")
-        hp.font.size = PptxPt(32)
+        hp.font.size = PptxPt(30)
         hp.font.bold = True
-        hp.font.color.rgb = RGBColor(30, 58, 138)
+        hp.font.color.rgb = theme["head_fg"]
 
-        # Пункты
-        btb = sl.shapes.add_textbox(Inches(0.9), Inches(1.7), Inches(11.5), Inches(5.2))
+        # Тонкая линия под заголовком
+        line = sl.shapes.add_shape(MSO_SHAPE.RECTANGLE, Inches(0.7), Inches(1.38), Inches(2.5), Inches(0.06))
+        line.fill.solid()
+        line.fill.fore_color.rgb = theme["accent"]
+        line.line.fill.background()
+
+        # Фотка справа (если нашлась)
+        img_bytes = fetch_slide_image(slide_data.get("image_query", ""))
+        text_width = Inches(7.2) if img_bytes else Inches(11.8)
+
+        if img_bytes:
+            try:
+                pil_img = Image.open(io.BytesIO(img_bytes))
+                w, h = pil_img.size
+                box_w, box_h = 4.6, 4.8
+                ratio = min(box_w / w, box_h / h)
+                final_w, final_h = w * ratio, h * ratio
+                left = 8.15 + (box_w - final_w) / 2
+                top = 1.7 + (box_h - final_h) / 2
+                sl.shapes.add_picture(io.BytesIO(img_bytes), Inches(left), Inches(top), Inches(final_w), Inches(final_h))
+            except Exception:
+                text_width = Inches(11.8)
+
+        # Пункты слева
+        btb = sl.shapes.add_textbox(Inches(0.7), Inches(1.75), text_width, Inches(5.0))
         btf = btb.text_frame
         btf.word_wrap = True
         for idx, bullet in enumerate(slide_data.get("bullets", [])):
             bp = btf.paragraphs[0] if idx == 0 else btf.add_paragraph()
             bp.text = f"• {bullet}"
-            bp.font.size = PptxPt(22)
-            bp.font.color.rgb = RGBColor(31, 41, 55)
+            bp.font.size = PptxPt(20)
+            bp.font.color.rgb = theme["body_fg"]
             bp.space_after = PptxPt(14)
+
+        # Номер слайда
+        num_tb = sl.shapes.add_textbox(Inches(12.2), Inches(6.95), Inches(0.8), Inches(0.4))
+        np = num_tb.text_frame.paragraphs[0]
+        np.text = f"{slide_idx}/{len(slides_list)}"
+        np.font.size = PptxPt(13)
+        np.font.color.rgb = theme["sub_fg"]
 
     buf = io.BytesIO()
     prs.save(buf)
@@ -472,8 +613,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await update.message.reply_text("📝 Кидай фото параграфа или текст — сразу сделаю короткий конспект!")
         return
     if text == "📊 Презентация":
-        session["next_action"] = "pptx"
-        await update.message.reply_text("📊 Напиши тему презентации и сколько слайдов (например: Вулканы, 7 слайдов):")
+        await update.message.reply_text("🎨 Выбери оформление презентации:", reply_markup=pptx_theme_keyboard())
         return
     if text == "📄 Доклад":
         session["next_action"] = "docx"
@@ -493,10 +633,11 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
     if session.get("next_action") == "pptx":
         session["next_action"] = None
-        await update.message.reply_text("⏳ Собираю презентацию PowerPoint, подожди ~10 секунд...")
+        theme_key = session.get("pptx_theme", "dark")
+        await update.message.reply_text("⏳ Собираю презентацию с фотками и оформлением, подожди ~15–20 секунд...")
         await update.message.chat.send_action(ChatAction.UPLOAD_DOCUMENT)
         try:
-            filename, file_bytes = await asyncio.to_thread(build_pptx, text)
+            filename, file_bytes = await asyncio.to_thread(build_pptx, text, theme_key)
             await update.message.reply_document(document=io.BytesIO(file_bytes), filename=filename, caption="📊 Готово!")
         except Exception as e:
             logger.exception("Ошибка генерации PPTX")
@@ -634,6 +775,15 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await query.message.reply_text("⚡ Режим «Тест» включён — кидай фото/текст, дам только ответы по номерам.")
         else:
             await query.message.reply_text("✅ Режим «Тест» выключен.")
+
+    elif data.startswith("pptx_theme:"):
+        theme_key = data.split(":")[1]
+        session["pptx_theme"] = theme_key
+        session["next_action"] = "pptx"
+        theme_name = PPTX_THEMES.get(theme_key, {}).get("name", theme_key)
+        await query.message.reply_text(
+            f"🎨 Выбрана тема: {theme_name}\n\nТеперь напиши тему презентации и сколько слайдов (например: Вулканы, 7 слайдов):"
+        )
 
     elif data == "new_task":
         session["history"] = []
