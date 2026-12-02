@@ -8,10 +8,15 @@ import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
+from docx import Document
+from docx.shared import Pt
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
 from PIL import Image, ImageDraw, ImageFont
+from pptx import Presentation
+from pptx.dml.color import RGBColor
+from pptx.util import Inches, Pt as PptxPt
 from telegram import (
     BotCommand,
     InlineKeyboardButton,
@@ -108,10 +113,121 @@ def main_reply_keyboard() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         [
             ["📝 Конспект", "⚡ Тест", "🔄 Новая"],
+            ["📊 Презентация", "📄 Доклад"],
             ["✂️ Коротко", "📄 Средне", "📚 Большой"],
         ],
         resize_keyboard=True,
     )
+
+
+def build_pptx(topic: str) -> tuple[str, bytes]:
+    prompt = (
+        f"Сделай структуру школьной презентации на тему: {topic}.\n"
+        "Пиши простым, грамотным и живым языком, без канцелярита и штампов нейросетей. "
+        "Верни ТОЛЬКО валидный JSON без markdown-обёрток:\n"
+        '{"title": "Заголовок презентации", "subtitle": "Краткий подзаголовок", '
+        '"slides": [{"title": "Заголовок слайда", "bullets": ["Тезис 1", "Тезис 2", "Тезис 3"]}]}'
+    )
+    resp = client.models.generate_content(
+        model=GEMINI_MODEL,
+        contents=prompt,
+        config=types.GenerateContentConfig(temperature=0.4, response_mime_type="application/json"),
+    )
+    data = json.loads(resp.text)
+
+    prs = Presentation()
+    prs.slide_width = Inches(13.333)
+    prs.slide_height = Inches(7.5)
+    blank = prs.slide_layouts[6]
+
+    # Титульный слайд
+    s0 = prs.slides.add_slide(blank)
+    bg0 = s0.background.fill
+    bg0.solid()
+    bg0.fore_color.rgb = RGBColor(23, 37, 84)  # тёмно-синий
+
+    tb = s0.shapes.add_textbox(Inches(1.0), Inches(2.2), Inches(11.3), Inches(2.0))
+    tf = tb.text_frame
+    tf.word_wrap = True
+    p = tf.paragraphs[0]
+    p.text = data.get("title", topic)
+    p.font.size = PptxPt(44)
+    p.font.bold = True
+    p.font.color.rgb = RGBColor(255, 255, 255)
+
+    sub = s0.shapes.add_textbox(Inches(1.0), Inches(4.4), Inches(11.3), Inches(1.2))
+    stf = sub.text_frame
+    stf.word_wrap = True
+    sp = stf.paragraphs[0]
+    sp.text = data.get("subtitle", "")
+    sp.font.size = PptxPt(24)
+    sp.font.color.rgb = RGBColor(191, 219, 254)
+
+    # Основные слайды
+    for slide_data in data.get("slides", []):
+        sl = prs.slides.add_slide(blank)
+        bg = sl.background.fill
+        bg.solid()
+        bg.fore_color.rgb = RGBColor(248, 250, 252)
+
+        # Заголовок
+        htb = sl.shapes.add_textbox(Inches(0.8), Inches(0.5), Inches(11.7), Inches(1.0))
+        htf = htb.text_frame
+        htf.word_wrap = True
+        hp = htf.paragraphs[0]
+        hp.text = slide_data.get("title", "")
+        hp.font.size = PptxPt(32)
+        hp.font.bold = True
+        hp.font.color.rgb = RGBColor(30, 58, 138)
+
+        # Пункты
+        btb = sl.shapes.add_textbox(Inches(0.9), Inches(1.7), Inches(11.5), Inches(5.2))
+        btf = btb.text_frame
+        btf.word_wrap = True
+        for idx, bullet in enumerate(slide_data.get("bullets", [])):
+            bp = btf.paragraphs[0] if idx == 0 else btf.add_paragraph()
+            bp.text = f"• {bullet}"
+            bp.font.size = PptxPt(22)
+            bp.font.color.rgb = RGBColor(31, 41, 55)
+            bp.space_after = PptxPt(14)
+
+    buf = io.BytesIO()
+    prs.save(buf)
+    safe_name = re.sub(r"[^\w\s-]", "", data.get("title", "presentation"))[:40].strip() or "presentation"
+    return f"{safe_name}.pptx", buf.getvalue()
+
+
+def build_docx(topic: str) -> tuple[str, bytes]:
+    prompt = (
+        f"Напиши школьный доклад/сообщение на тему: {topic}.\n"
+        "Пиши грамотным, простым и естественным языком, без канцелярита и штампов нейросетей. "
+        "Верни ТОЛЬКО валидный JSON без markdown-обёрток:\n"
+        '{"title": "Название доклада", "sections": [{"heading": "Подзаголовок", "paragraphs": ["Абзац 1", "Абзац 2"]}]}'
+    )
+    resp = client.models.generate_content(
+        model=GEMINI_MODEL,
+        contents=prompt,
+        config=types.GenerateContentConfig(temperature=0.4, response_mime_type="application/json"),
+    )
+    data = json.loads(resp.text)
+
+    doc = Document()
+    style = doc.styles["Normal"]
+    style.font.name = "Times New Roman"
+    style.font.size = Pt(14)
+
+    doc.add_heading(data.get("title", topic), level=0)
+    for sec in data.get("sections", []):
+        if sec.get("heading"):
+            doc.add_heading(sec["heading"], level=1)
+        for para in sec.get("paragraphs", []):
+            p = doc.add_paragraph(para)
+            p.paragraph_format.space_after = Pt(8)
+
+    buf = io.BytesIO()
+    doc.save(buf)
+    safe_name = re.sub(r"[^\w\s-]", "", data.get("title", "doklad"))[:40].strip() or "doklad"
+    return f"{safe_name}.docx", buf.getvalue()
 
 
 def load_hw() -> dict[str, list[str]]:
@@ -355,6 +471,14 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         session["next_action"] = "summary"
         await update.message.reply_text("📝 Кидай фото параграфа или текст — сразу сделаю короткий конспект!")
         return
+    if text == "📊 Презентация":
+        session["next_action"] = "pptx"
+        await update.message.reply_text("📊 Напиши тему презентации и сколько слайдов (например: Вулканы, 7 слайдов):")
+        return
+    if text == "📄 Доклад":
+        session["next_action"] = "docx"
+        await update.message.reply_text("📄 Напиши тему доклада для Word:")
+        return
     if text == "⚡ Тест":
         await cmd_test(update, context)
         return
@@ -365,6 +489,30 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         mapping = {"✂️ Коротко": "short", "📄 Средне": "medium", "📚 Большой": "long"}
         session["length"] = mapping[text]
         await update.message.reply_text(f"📏 Размер ответа: {text}")
+        return
+
+    if session.get("next_action") == "pptx":
+        session["next_action"] = None
+        await update.message.reply_text("⏳ Собираю презентацию PowerPoint, подожди ~10 секунд...")
+        await update.message.chat.send_action(ChatAction.UPLOAD_DOCUMENT)
+        try:
+            filename, file_bytes = await asyncio.to_thread(build_pptx, text)
+            await update.message.reply_document(document=io.BytesIO(file_bytes), filename=filename, caption="📊 Готово!")
+        except Exception as e:
+            logger.exception("Ошибка генерации PPTX")
+            await update.message.reply_text(f"⚠️ Не удалось собрать презентацию: {e}")
+        return
+
+    if session.get("next_action") == "docx":
+        session["next_action"] = None
+        await update.message.reply_text("⏳ Пишу доклад в Word, подожди ~10 секунд...")
+        await update.message.chat.send_action(ChatAction.UPLOAD_DOCUMENT)
+        try:
+            filename, file_bytes = await asyncio.to_thread(build_docx, text)
+            await update.message.reply_document(document=io.BytesIO(file_bytes), filename=filename, caption="📄 Готово!")
+        except Exception as e:
+            logger.exception("Ошибка генерации DOCX")
+            await update.message.reply_text(f"⚠️ Не удалось собрать доклад: {e}")
         return
 
     if session.get("next_action") == "summary":
