@@ -4,7 +4,9 @@ import json
 import logging
 import os
 import re
+import sqlite3
 import threading
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
@@ -58,6 +60,56 @@ client = genai.Client(api_key=GEMINI_API_KEY)
 DATA_DIR = Path(__file__).parent / "data"
 DATA_DIR.mkdir(exist_ok=True)
 HW_FILE = DATA_DIR / "homework.json"
+STATS_DB = DATA_DIR / "stats.db"
+
+
+def init_db() -> None:
+    with sqlite3.connect(STATS_DB) as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS users (
+                user_id INTEGER PRIMARY KEY,
+                username TEXT,
+                full_name TEXT,
+                requests INTEGER DEFAULT 0,
+                pptx_count INTEGER DEFAULT 0,
+                docx_count INTEGER DEFAULT 0,
+                last_seen TEXT
+            )
+            """
+        )
+
+
+def log_usage(user, kind: str = "req") -> None:
+    if not user:
+        return
+    now = datetime.now().strftime("%d.%m %H:%M")
+    username = f"@{user.username}" if user.username else ""
+    full_name = user.full_name or "Без имени"
+    inc_req = 1 if kind == "req" else 0
+    inc_pptx = 1 if kind == "pptx" else 0
+    inc_docx = 1 if kind == "docx" else 0
+    try:
+        with sqlite3.connect(STATS_DB) as conn:
+            conn.execute(
+                """
+                INSERT INTO users (user_id, username, full_name, requests, pptx_count, docx_count, last_seen)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    username = excluded.username,
+                    full_name = excluded.full_name,
+                    requests = users.requests + excluded.requests,
+                    pptx_count = users.pptx_count + excluded.pptx_count,
+                    docx_count = users.docx_count + excluded.docx_count,
+                    last_seen = excluded.last_seen
+                """,
+                (user.id, username, full_name, inc_req, inc_pptx, inc_docx, now),
+            )
+    except Exception:
+        logger.warning("Не удалось записать статистику")
+
+
+init_db()
 
 SYSTEM_PROMPTS = {
     "short": (
@@ -250,22 +302,24 @@ def build_pptx(topic: str, theme_key: str = "dark") -> tuple[str, bytes]:
     bar0.fill.fore_color.rgb = theme["accent"]
     bar0.line.fill.background()
 
-    tb = s0.shapes.add_textbox(Inches(1.1), Inches(2.2), Inches(11.2), Inches(2.0))
+    tb = s0.shapes.add_textbox(Inches(1.1), Inches(2.0), Inches(11.2), Inches(2.2))
     tf = tb.text_frame
     tf.word_wrap = True
     p = tf.paragraphs[0]
-    p.text = data.get("title", topic)
-    p.font.size = PptxPt(44)
-    p.font.bold = True
-    p.font.color.rgb = theme["title_fg"]
+    run = p.add_run()
+    run.text = data.get("title", topic)
+    run.font.size = PptxPt(48)
+    run.font.bold = True
+    run.font.color.rgb = theme["title_fg"]
 
-    sub = s0.shapes.add_textbox(Inches(1.1), Inches(4.4), Inches(11.2), Inches(1.2))
+    sub = s0.shapes.add_textbox(Inches(1.1), Inches(4.4), Inches(11.2), Inches(1.4))
     stf = sub.text_frame
     stf.word_wrap = True
     sp = stf.paragraphs[0]
-    sp.text = data.get("subtitle", "")
-    sp.font.size = PptxPt(24)
-    sp.font.color.rgb = theme["sub_fg"]
+    srun = sp.add_run()
+    srun.text = data.get("subtitle", "")
+    srun.font.size = PptxPt(28)
+    srun.font.color.rgb = theme["sub_fg"]
 
     # Основные слайды
     slides_list = data.get("slides", [])
@@ -282,55 +336,58 @@ def build_pptx(topic: str, theme_key: str = "dark") -> tuple[str, bytes]:
         top_bar.line.fill.background()
 
         # Заголовок
-        htb = sl.shapes.add_textbox(Inches(0.7), Inches(0.45), Inches(11.9), Inches(0.95))
+        htb = sl.shapes.add_textbox(Inches(0.7), Inches(0.4), Inches(11.9), Inches(1.05))
         htf = htb.text_frame
         htf.word_wrap = True
         hp = htf.paragraphs[0]
-        hp.text = slide_data.get("title", "")
-        hp.font.size = PptxPt(30)
-        hp.font.bold = True
-        hp.font.color.rgb = theme["head_fg"]
+        hrun = hp.add_run()
+        hrun.text = slide_data.get("title", "")
+        hrun.font.size = PptxPt(36)
+        hrun.font.bold = True
+        hrun.font.color.rgb = theme["head_fg"]
 
         # Тонкая линия под заголовком
-        line = sl.shapes.add_shape(MSO_SHAPE.RECTANGLE, Inches(0.7), Inches(1.38), Inches(2.5), Inches(0.06))
+        line = sl.shapes.add_shape(MSO_SHAPE.RECTANGLE, Inches(0.7), Inches(1.45), Inches(2.8), Inches(0.07))
         line.fill.solid()
         line.fill.fore_color.rgb = theme["accent"]
         line.line.fill.background()
 
         # Фотка справа (если нашлась)
         img_bytes = fetch_slide_image(slide_data.get("image_query", ""))
-        text_width = Inches(7.2) if img_bytes else Inches(11.8)
+        text_width = Inches(7.3) if img_bytes else Inches(11.9)
 
         if img_bytes:
             try:
                 pil_img = Image.open(io.BytesIO(img_bytes))
                 w, h = pil_img.size
-                box_w, box_h = 4.6, 4.8
+                box_w, box_h = 4.5, 4.8
                 ratio = min(box_w / w, box_h / h)
                 final_w, final_h = w * ratio, h * ratio
-                left = 8.15 + (box_w - final_w) / 2
-                top = 1.7 + (box_h - final_h) / 2
+                left = 8.2 + (box_w - final_w) / 2
+                top = 1.75 + (box_h - final_h) / 2
                 sl.shapes.add_picture(io.BytesIO(img_bytes), Inches(left), Inches(top), Inches(final_w), Inches(final_h))
             except Exception:
-                text_width = Inches(11.8)
+                text_width = Inches(11.9)
 
         # Пункты слева
-        btb = sl.shapes.add_textbox(Inches(0.7), Inches(1.75), text_width, Inches(5.0))
+        btb = sl.shapes.add_textbox(Inches(0.7), Inches(1.75), text_width, Inches(5.1))
         btf = btb.text_frame
         btf.word_wrap = True
         for idx, bullet in enumerate(slide_data.get("bullets", [])):
             bp = btf.paragraphs[0] if idx == 0 else btf.add_paragraph()
-            bp.text = f"• {bullet}"
-            bp.font.size = PptxPt(20)
-            bp.font.color.rgb = theme["body_fg"]
-            bp.space_after = PptxPt(14)
+            brun = bp.add_run()
+            brun.text = f"• {bullet}"
+            brun.font.size = PptxPt(25)
+            brun.font.color.rgb = theme["body_fg"]
+            bp.space_after = PptxPt(16)
 
         # Номер слайда
-        num_tb = sl.shapes.add_textbox(Inches(12.2), Inches(6.95), Inches(0.8), Inches(0.4))
+        num_tb = sl.shapes.add_textbox(Inches(12.1), Inches(6.9), Inches(0.9), Inches(0.4))
         np = num_tb.text_frame.paragraphs[0]
-        np.text = f"{slide_idx}/{len(slides_list)}"
-        np.font.size = PptxPt(13)
-        np.font.color.rgb = theme["sub_fg"]
+        nrun = np.add_run()
+        nrun.text = f"{slide_idx}/{len(slides_list)}"
+        nrun.font.size = PptxPt(15)
+        nrun.font.color.rgb = theme["head_fg"]
 
     buf = io.BytesIO()
     prs.save(buf)
@@ -545,6 +602,27 @@ async def cmd_dz(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text("🛠 Раздел /dz пока в разработке!")
 
 
+async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    with sqlite3.connect(STATS_DB) as conn:
+        rows = conn.execute(
+            "SELECT full_name, username, requests, pptx_count, docx_count, last_seen "
+            "FROM users ORDER BY (requests + pptx_count + docx_count) DESC LIMIT 30"
+        ).fetchall()
+    if not rows:
+        await update.message.reply_text("📊 Пока никто не пользовался ботом.")
+        return
+    total_req = sum(r[2] for r in rows)
+    total_files = sum(r[3] + r[4] for r in rows)
+    lines = [f"📊 Статистика класса (учеников: {len(rows)}, запросов: {total_req}, файлов: {total_files}):\n"]
+    for i, (name, uname, req, pptx_c, docx_c, seen) in enumerate(rows, start=1):
+        tag = f" ({uname})" if uname else ""
+        extra = ""
+        if pptx_c or docx_c:
+            extra = f" | 📊{pptx_c} 📄{docx_c}"
+        lines.append(f"{i}. {name}{tag} — {req} запр.{extra} [{seen}]")
+    await update.message.reply_text("\n".join(lines))
+
+
 async def cmd_test(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     session = get_session(update.effective_user.id)
     session["test_mode"] = not session.get("test_mode", False)
@@ -638,6 +716,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await update.message.chat.send_action(ChatAction.UPLOAD_DOCUMENT)
         try:
             filename, file_bytes = await asyncio.to_thread(build_pptx, text, theme_key)
+            log_usage(update.effective_user, "pptx")
             await update.message.reply_document(document=io.BytesIO(file_bytes), filename=filename, caption="📊 Готово!")
         except Exception as e:
             logger.exception("Ошибка генерации PPTX")
@@ -650,6 +729,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await update.message.chat.send_action(ChatAction.UPLOAD_DOCUMENT)
         try:
             filename, file_bytes = await asyncio.to_thread(build_docx, text)
+            log_usage(update.effective_user, "docx")
             await update.message.reply_document(document=io.BytesIO(file_bytes), filename=filename, caption="📄 Готово!")
         except Exception as e:
             logger.exception("Ошибка генерации DOCX")
@@ -662,6 +742,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
     await update.message.chat.send_action(ChatAction.TYPING)
     try:
+        log_usage(update.effective_user, "req")
         reply = await ask_gemini(user_id, [types.Part.from_text(text=text)])
         await send_long_reply(update.message, reply, reply_markup=answer_keyboard(session["length"], session["test_mode"]))
     except Exception as e:
@@ -688,6 +769,7 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             types.Part.from_text(text=caption),
         ]
         reply = await ask_gemini(user_id, parts)
+        log_usage(update.effective_user, "req")
         await send_long_reply(update.message, reply, reply_markup=answer_keyboard(session["length"], session["test_mode"]))
     except Exception as e:
         logger.exception("Ошибка при обработке фото")
@@ -707,6 +789,7 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             types.Part.from_text(text="Ответь кратко на вопрос из голосового сообщения."),
         ]
         reply = await ask_gemini(user_id, parts)
+        log_usage(update.effective_user, "req")
         session = get_session(user_id)
         await send_long_reply(update.message, reply, reply_markup=answer_keyboard(session["length"]))
     except Exception as e:
@@ -869,6 +952,7 @@ async def post_init(app: Application) -> None:
             BotCommand("start", "Меню и быстрые кнопки"),
             BotCommand("new", "Новая задача (сброс контекста)"),
             BotCommand("test", "Режим Тест (только ответы)"),
+            BotCommand("stats", "Статистика пользователей"),
             BotCommand("dz", "Домашка (в разработке)"),
         ]
     )
@@ -891,6 +975,7 @@ def main() -> None:
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("new", cmd_new))
     app.add_handler(CommandHandler("test", cmd_test))
+    app.add_handler(CommandHandler("stats", cmd_stats))
     app.add_handler(CommandHandler("dz", cmd_dz))
     app.add_handler(CallbackQueryHandler(handle_callback))
     app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
