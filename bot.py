@@ -12,7 +12,13 @@ from dotenv import load_dotenv
 from google import genai
 from google.genai import types
 from PIL import Image, ImageDraw, ImageFont
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import (
+    BotCommand,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    ReplyKeyboardMarkup,
+    Update,
+)
 from telegram.constants import ChatAction
 from telegram.ext import (
     Application,
@@ -88,8 +94,24 @@ USER_SESSIONS: dict[int, dict] = {}
 
 def get_session(user_id: int) -> dict:
     if user_id not in USER_SESSIONS:
-        USER_SESSIONS[user_id] = {"mode": "short", "length": "short", "test_mode": False, "history": []}
+        USER_SESSIONS[user_id] = {
+            "mode": "short",
+            "length": "short",
+            "test_mode": False,
+            "next_action": None,
+            "history": [],
+        }
     return USER_SESSIONS[user_id]
+
+
+def main_reply_keyboard() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        [
+            ["📝 Конспект", "⚡ Тест", "🔄 Новая"],
+            ["✂️ Коротко", "📄 Средне", "📚 Большой"],
+        ],
+        resize_keyboard=True,
+    )
 
 
 def load_hw() -> dict[str, list[str]]:
@@ -244,7 +266,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "/test — режим «Тест» (только сетка ответов)\n"
         "/dz — домашка (в разработке)"
     )
-    await update.message.reply_text(text)
+    await update.message.reply_text(text, reply_markup=main_reply_keyboard())
 
 
 async def cmd_new(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -325,11 +347,34 @@ async def send_long_reply(message, text: str, reply_markup=None) -> None:
 
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user_id = update.effective_user.id
+    session = get_session(user_id)
+    text = update.message.text.strip()
+
+    # Быстрые кнопки снизу
+    if text == "📝 Конспект":
+        session["next_action"] = "summary"
+        await update.message.reply_text("📝 Кидай фото параграфа или текст — сразу сделаю короткий конспект!")
+        return
+    if text == "⚡ Тест":
+        await cmd_test(update, context)
+        return
+    if text == "🔄 Новая":
+        await cmd_new(update, context)
+        return
+    if text in ("✂️ Коротко", "📄 Средне", "📚 Большой"):
+        mapping = {"✂️ Коротко": "short", "📄 Средне": "medium", "📚 Большой": "long"}
+        session["length"] = mapping[text]
+        await update.message.reply_text(f"📏 Размер ответа: {text}")
+        return
+
+    if session.get("next_action") == "summary":
+        text = f"Сделай короткий конспект:\n{text}"
+        session["next_action"] = None
+
     await update.message.chat.send_action(ChatAction.TYPING)
     try:
-        reply = await ask_gemini(user_id, [types.Part.from_text(text=update.message.text)])
-        session = get_session(user_id)
-        await send_long_reply(update.message, reply, reply_markup=answer_keyboard(session["length"]))
+        reply = await ask_gemini(user_id, [types.Part.from_text(text=text)])
+        await send_long_reply(update.message, reply, reply_markup=answer_keyboard(session["length"], session["test_mode"]))
     except Exception as e:
         logger.exception("Ошибка при обработке текста")
         await update.message.reply_text(f"⚠️ Ошибка: {e}")
@@ -337,20 +382,24 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
 async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user_id = update.effective_user.id
+    session = get_session(user_id)
     await update.message.chat.send_action(ChatAction.TYPING)
     try:
         photo = update.message.photo[-1]
         tg_file = await photo.get_file()
         img_bytes = bytes(await tg_file.download_as_bytearray())
 
-        caption = update.message.caption or "Реши задание на фото."
+        if session.get("next_action") == "summary":
+            caption = update.message.caption or "Сделай короткий конспект по этому фото."
+            session["next_action"] = None
+        else:
+            caption = update.message.caption or "Реши задание на фото."
         parts = [
             types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg"),
             types.Part.from_text(text=caption),
         ]
         reply = await ask_gemini(user_id, parts)
-        session = get_session(user_id)
-        await send_long_reply(update.message, reply, reply_markup=answer_keyboard(session["length"]))
+        await send_long_reply(update.message, reply, reply_markup=answer_keyboard(session["length"], session["test_mode"]))
     except Exception as e:
         logger.exception("Ошибка при обработке фото")
         await update.message.reply_text(f"⚠️ Ошибка при обработке фото: {e}")
@@ -516,6 +565,17 @@ def start_health_server() -> None:
     logger.info("Health-сервер запущен на порту %s", port)
 
 
+async def post_init(app: Application) -> None:
+    await app.bot.set_my_commands(
+        [
+            BotCommand("start", "Меню и быстрые кнопки"),
+            BotCommand("new", "Новая задача (сброс контекста)"),
+            BotCommand("test", "Режим Тест (только ответы)"),
+            BotCommand("dz", "Домашка (в разработке)"),
+        ]
+    )
+
+
 def main() -> None:
     start_health_server()
     proxy_url = os.getenv("PROXY_URL", "").strip()
@@ -524,6 +584,7 @@ def main() -> None:
         .token(TELEGRAM_BOT_TOKEN)
         .connect_timeout(20.0)
         .read_timeout(30.0)
+        .post_init(post_init)
     )
     if proxy_url:
         builder = builder.proxy(proxy_url).get_updates_proxy(proxy_url)
