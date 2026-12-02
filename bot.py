@@ -828,7 +828,16 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         try:
             reply = await ask_gemini(
                 user_id,
-                [types.Part.from_text(text="Сократи свой последний ответ в 2 раза — оставь только самое главное, максимально коротко.")],
+                [
+                    types.Part.from_text(
+                        text=(
+                            "Аккуратно сократи свой последний ответ примерно на 30–40%: "
+                            "убери только лишние слова и повторы, но ОБЯЗАТЕЛЬНО сохрани все ключевые факты, "
+                            "формулы, даты, важные шаги решения и точный ответ. "
+                            "Текст должен остаться полным, связным и понятным, не выкидывай главное."
+                        )
+                    )
+                ],
             )
             await send_long_reply(query.message, reply, reply_markup=answer_keyboard(session["length"]))
         except Exception as e:
