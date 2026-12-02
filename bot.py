@@ -603,6 +603,8 @@ async def cmd_dz(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if (update.effective_user.username or "").lower() != "destrolm":
+        return
     with sqlite3.connect(STATS_DB) as conn:
         rows = conn.execute(
             "SELECT full_name, username, requests, pptx_count, docx_count, last_seen "
@@ -952,7 +954,6 @@ async def post_init(app: Application) -> None:
             BotCommand("start", "Меню и быстрые кнопки"),
             BotCommand("new", "Новая задача (сброс контекста)"),
             BotCommand("test", "Режим Тест (только ответы)"),
-            BotCommand("stats", "Статистика пользователей"),
             BotCommand("dz", "Домашка (в разработке)"),
         ]
     )
