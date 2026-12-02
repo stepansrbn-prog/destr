@@ -141,7 +141,7 @@ SYSTEM_PROMPTS = {
         "  - в теореме Пифагора сначала пиши формулу буквами (AB² = AC² + BC²), потом подставляй числа и упрощай корень (например, √136 = 2√34);\n"
         "  - единицы измерения в действиях пиши в скобках: 6 (см), 48 (см²).\n"
         "  Ответ: (например: S_ABCD = 48 см²).\n"
-        "  В САМОМ КОНЦЕ ответа по геометрии ВСЕГДА добавляй блок чертежа в формате:\n"
+        "  В САМОМ КОНЦЕ ответа по геометрии ВСЕГДА добавляй блок чертежа <draw>...</draw> ДЛЯ КАЖДОЙ задачи (даже если на фото уже есть рисунок) в формате:\n"
         "<draw>{\"points\":{\"A\":[0,0],\"B\":[4,0],\"C\":[2,3]},\"segments\":[[\"A\",\"B\",\"4\"],[\"B\",\"C\",\"\"],[\"C\",\"A\",\"\"]],\"dashed\":[],\"circles\":[]}</draw>\n"
         "где points — координаты вершин [x, y] (y вверх), segments — отрезки [точка1, точка2, подпись_или_пусто], "
         "dashed — пунктирные линии (высоты, медианы, диагонали), circles — окружности [центр_точка, радиус].\n"
@@ -533,18 +533,21 @@ def render_geometry_diagram(spec: dict) -> bytes | None:
     return buf.getvalue()
 
 
-def extract_diagram(text: str) -> tuple[str, bytes | None]:
-    match = re.search(r"<draw>(.*?)</draw>", text, flags=re.DOTALL)
-    if not match:
-        return text, None
-    clean_text = (text[: match.start()] + text[match.end() :]).strip()
-    try:
-        spec = json.loads(match.group(1).strip())
-        png_bytes = render_geometry_diagram(spec)
-        return clean_text, png_bytes
-    except Exception:
-        logger.warning("Не удалось отрисовать чертёж")
-        return clean_text, None
+def extract_diagrams(text: str) -> tuple[str, list[bytes]]:
+    matches = re.findall(r"<draw>(.*?)</draw>", text, flags=re.DOTALL)
+    if not matches:
+        return text, []
+    clean_text = re.sub(r"<draw>.*?</draw>", "", text, flags=re.DOTALL).strip()
+    diagrams: list[bytes] = []
+    for raw in matches:
+        try:
+            spec = json.loads(raw.strip())
+            png_bytes = render_geometry_diagram(spec)
+            if png_bytes:
+                diagrams.append(png_bytes)
+        except Exception:
+            logger.warning("Не удалось отрисовать чертёж")
+    return clean_text, diagrams
 
 
 def answer_keyboard(length: str = "short", test_mode: bool = False) -> InlineKeyboardMarkup:
@@ -681,9 +684,10 @@ async def ask_gemini(user_id: int, parts: list) -> str:
 
 
 async def send_long_reply(message, text: str, reply_markup=None) -> None:
-    clean_text, diagram_png = extract_diagram(text)
-    if diagram_png:
-        await message.reply_photo(photo=io.BytesIO(diagram_png), caption="📐 Чертёж к задаче")
+    clean_text, diagrams = extract_diagrams(text)
+    for idx, png in enumerate(diagrams, start=1):
+        cap = f"📐 Чертёж к задаче {idx}" if len(diagrams) > 1 else "📐 Чертёж к задаче"
+        await message.reply_photo(photo=io.BytesIO(png), caption=cap)
     # Telegram ограничивает сообщение 4096 символами
     chunk_size = 4000
     for i in range(0, len(clean_text), chunk_size):
